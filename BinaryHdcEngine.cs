@@ -30,12 +30,34 @@ namespace BinaryHdcService
         private readonly ConcurrentDictionary<string, ulong[]> _cache = new();
 
         /// <summary>
+        /// Weight applied to the character n-gram signal during hybrid bundling.
+        /// Higher values give more influence to spelling-level similarity.
+        /// </summary>
+        public int NgramWeight { get; set; } = 1;
+
+        /// <summary>
+        /// Weight applied to the BPE subword signal during hybrid bundling.
+        /// Higher values give more influence to semantic-level similarity.
+        /// </summary>
+        public int SubwordWeight { get; set; } = 1;
+
+        /// <summary>
+        /// Controls whether hybrid encoding (n-grams + subwords) is active.
+        /// When false, only n-grams are used (original behavior).
+        /// </summary>
+        public bool HybridEnabled => _normalizer.HasTiktoken;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="BinaryHdcEngine"/> class.
         /// </summary>
         /// <param name="normalizer">The token normalizer used for text preprocessing.</param>
-        public BinaryHdcEngine(TokenNormalizer normalizer)
+        /// <param name="ngramWeight">Weight for the character n-gram signal (default 1).</param>
+        /// <param name="subwordWeight">Weight for the BPE subword signal (default 1).</param>
+        public BinaryHdcEngine(TokenNormalizer normalizer, int ngramWeight = 1, int subwordWeight = 1)
         {
             _normalizer = normalizer;
+            NgramWeight = ngramWeight > 0 ? ngramWeight : 1;
+            SubwordWeight = subwordWeight > 0 ? subwordWeight : 1;
         }
 
         /// <summary>
@@ -63,7 +85,8 @@ namespace BinaryHdcService
 
         /// <summary>
         /// Encodes a block of text into a single 8,192-bit hypervector.
-        /// The text is normalized, broken into n-grams, and bundled using majority rule.
+        /// When Tiktoken is configured, produces a hybrid vector by bundling both
+        /// the character n-gram signal and the BPE subword signal with adjustable weights.
         /// </summary>
         /// <param name="text">The raw text to encode.</param>
         /// <returns>A holographic representation of the input text.</returns>
@@ -73,11 +96,27 @@ namespace BinaryHdcService
 
             return _cache.GetOrAdd(text, t =>
             {
+                // 1. Character n-gram signal (spelling-level)
                 var ngrams = _normalizer.GetNGrams(t);
-                if (ngrams.Count == 0) return new ulong[UlongCount];
+                var ngramVec = ngrams.Count > 0
+                    ? Bundle(ngrams.Select(GetTokenVector).ToList())
+                    : new ulong[UlongCount];
 
-                var vectors = ngrams.Select(GetTokenVector).ToList();
-                return Bundle(vectors);
+                // 2. If Tiktoken is not available, return the n-gram vector (original behavior)
+                if (!HybridEnabled)
+                    return ngramVec;
+
+                // 3. BPE subword signal (semantic-level)
+                var subwords = _normalizer.GetSubwordTokens(t);
+                var subwordVec = subwords.Count > 0
+                    ? Bundle(subwords.Select(GetTokenVector).ToList())
+                    : new ulong[UlongCount];
+
+                // 4. Hybrid bundle with adjustable weighting
+                return Bundle(
+                    new List<ulong[]> { ngramVec, subwordVec },
+                    new List<int> { NgramWeight, SubwordWeight }
+                );
             });
         }
 

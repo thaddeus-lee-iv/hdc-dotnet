@@ -2,18 +2,21 @@ using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Linq;
+using Microsoft.ML.Tokenizers;
 
 namespace BinaryHdcService
 {
     /// <summary>
     /// Handles text preprocessing, normalization, and n-gram extraction for HDC encoding.
-    /// Supports camelCase splitting, synonym expansion, and noise reduction.
+    /// Supports camelCase splitting, synonym expansion, noise reduction, and optional
+    /// BPE subword tokenization via Tiktoken (o200k_base).
     /// </summary>
     public class TokenNormalizer
     {
         private readonly int _ngramSize;
         private readonly Dictionary<string, string> _synonyms;
         private readonly HashSet<string> _commonWords;
+        private readonly Tokenizer? _tiktoken;
 
         private static readonly Regex CamelCaseLowerUpper = new Regex(@"([a-z0-9])([A-Z])", RegexOptions.Compiled);
         private static readonly Regex CamelCaseUpperTitle = new Regex(@"([A-Z]+)([A-Z][a-z])", RegexOptions.Compiled);
@@ -24,9 +27,11 @@ namespace BinaryHdcService
         /// <param name="ngramSize">The length of n-grams to extract (default is 3).</param>
         /// <param name="synonyms">Optional dictionary of word mappings for semantic expansion.</param>
         /// <param name="commonWords">Optional set of words to ignore during synonym expansion.</param>
-        public TokenNormalizer(int ngramSize = 3, Dictionary<string, string>? synonyms = null, HashSet<string>? commonWords = null)
+        /// <param name="tiktoken">Optional pre-initialized Tiktoken tokenizer for subword encoding.</param>
+        public TokenNormalizer(int ngramSize = 3, Dictionary<string, string>? synonyms = null, HashSet<string>? commonWords = null, Tokenizer? tiktoken = null)
         {
             _ngramSize = ngramSize;
+            _tiktoken = tiktoken;
             
             _synonyms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (synonyms != null)
@@ -123,6 +128,32 @@ namespace BinaryHdcService
                 ngrams.Add(normalized.Substring(i, _ngramSize));
             }
             return ngrams;
+        }
+
+        /// <summary>
+        /// Returns whether the Tiktoken subword tokenizer is available.
+        /// </summary>
+        public bool HasTiktoken => _tiktoken != null;
+
+        /// <summary>
+        /// Tokenizes text into BPE subword strings using the Tiktoken (o200k_base) tokenizer.
+        /// Falls back to n-grams if Tiktoken is not configured.
+        /// </summary>
+        /// <param name="text">The raw text to tokenize.</param>
+        /// <returns>A list of subword token strings.</returns>
+        public List<string> GetSubwordTokens(string text)
+        {
+            if (_tiktoken == null || string.IsNullOrWhiteSpace(text))
+                return GetNGrams(text);
+
+            var ids = _tiktoken.EncodeToIds(text);
+            var tokens = new List<string>(ids.Count);
+            foreach (var id in ids)
+            {
+                // Prefix with _TK_ to keep subword tokens in a separate namespace from n-gram tokens
+                tokens.Add($"_TK_{id}");
+            }
+            return tokens;
         }
     }
 }

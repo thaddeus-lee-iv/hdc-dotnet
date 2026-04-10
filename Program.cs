@@ -3,10 +3,20 @@ using BinaryHdcService;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.ML.Tokenizers;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton<TokenNormalizer>(sp => new TokenNormalizer(3));
-builder.Services.AddSingleton<BinaryHdcEngine>();
+
+// Initialize the Tiktoken (o200k_base / GPT-4o) tokenizer
+var tiktoken = TiktokenTokenizer.CreateForModel("gpt-4o");
+
+// Hybrid weighting: configurable via environment variables or appsettings
+var ngramWeight = int.TryParse(builder.Configuration["Hdc:NgramWeight"], out var nw) ? nw : 1;
+var subwordWeight = int.TryParse(builder.Configuration["Hdc:SubwordWeight"], out var sw) ? sw : 2;
+
+builder.Services.AddSingleton<TokenNormalizer>(sp => new TokenNormalizer(3, tiktoken: tiktoken));
+builder.Services.AddSingleton<BinaryHdcEngine>(sp => 
+    new BinaryHdcEngine(sp.GetRequiredService<TokenNormalizer>(), ngramWeight, subwordWeight));
 
 var app = builder.Build();
 
