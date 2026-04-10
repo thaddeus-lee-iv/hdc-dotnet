@@ -1,0 +1,24 @@
+# Build results
+[Bb]in/
+[Oo]bj/
+
+# IDE files
+.vs/
+.vscode/
+*.user
+*.userosscache
+*.sln.doccache
+
+# User-specific files
+*.rsuser
+*.suo
+*.user
+*.userosscache
+*.sln.doccache
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# App settings development
+appsettings.Development.json
