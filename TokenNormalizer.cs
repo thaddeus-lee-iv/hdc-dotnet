@@ -1,15 +1,13 @@
 using System;
 using System.Collections.Generic;
-using System.Text.RegularExpressions;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Microsoft.ML.Tokenizers;
 
 namespace BinaryHdcService
 {
     /// <summary>
-    /// Handles text preprocessing, normalization, and n-gram extraction for HDC encoding.
-    /// Supports camelCase splitting, synonym expansion, noise reduction, and optional
-    /// BPE subword tokenization via Tiktoken (o200k_base).
+    /// Preprocesses text and extracts word-scoped character n-grams and optional Tiktoken (o200k_base) BPE subwords.
     /// </summary>
     public class TokenNormalizer
     {
@@ -20,19 +18,23 @@ namespace BinaryHdcService
 
         private static readonly Regex CamelCaseLowerUpper = new Regex(@"([a-z0-9])([A-Z])", RegexOptions.Compiled);
         private static readonly Regex CamelCaseUpperTitle = new Regex(@"([A-Z]+)([A-Z][a-z])", RegexOptions.Compiled);
+        private static readonly Regex LongDigitSequence = new Regex(@"\d{4,}", RegexOptions.Compiled);
+        private static readonly Regex WordSplitter = new Regex(@"[^a-z0-9]+", RegexOptions.Compiled);
 
-        /// <summary>
-        /// Initializes a new instance of the <see cref="TokenNormalizer"/> class.
-        /// </summary>
-        /// <param name="ngramSize">The length of n-grams to extract (default is 3).</param>
-        /// <param name="synonyms">Optional dictionary of word mappings for semantic expansion.</param>
-        /// <param name="commonWords">Optional set of words to ignore during synonym expansion.</param>
-        /// <param name="tiktoken">Optional pre-initialized Tiktoken tokenizer for subword encoding.</param>
+        private static readonly HashSet<string> DefaultStopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
+            "has", "have", "had", "not", "but", "all", "any", "can", "will", "into",
+            "true", "false", "null", "none", "n/a", "na", "root", "core", "open", "end",
+            "field", "fields", "folder", "card", "value", "values", "history", "skills"
+        };
+
+        /// <summary>Creates a normalizer with configurable n-gram width, synonym map, stopword extensions, and optional Tiktoken tokenizer.</summary>
         public TokenNormalizer(int ngramSize = 3, Dictionary<string, string>? synonyms = null, HashSet<string>? commonWords = null, Tokenizer? tiktoken = null)
         {
             _ngramSize = ngramSize;
             _tiktoken = tiktoken;
-            
+
             _synonyms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (synonyms != null)
             {
@@ -42,7 +44,7 @@ namespace BinaryHdcService
                 }
             }
 
-            _commonWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _commonWords = new HashSet<string>(DefaultStopWords, StringComparer.OrdinalIgnoreCase);
             if (commonWords != null)
             {
                 foreach (var word in commonWords)
@@ -52,11 +54,7 @@ namespace BinaryHdcService
             }
         }
 
-        /// <summary>
-        /// Splits camelCase and PascalCase strings into space-separated words.
-        /// </summary>
-        /// <param name="text">The string to split.</param>
-        /// <returns>A space-separated string.</returns>
+        /// <summary>Splits camelCase and PascalCase strings into space-separated words.</summary>
         public string SplitCamelCase(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return text;
@@ -64,15 +62,11 @@ namespace BinaryHdcService
             return CamelCaseUpperTitle.Replace(s1, "$1 $2");
         }
 
-        /// <summary>
-        /// Replaces tokens with their defined synonyms.
-        /// </summary>
-        /// <param name="text">The normalized text.</param>
-        /// <returns>Text with synonyms expanded.</returns>
+        /// <summary>Replaces whole whitespace-delimited tokens with configured synonyms unless listed in commonWords.</summary>
         public string ExpandSynonyms(string text)
         {
             if (string.IsNullOrWhiteSpace(text) || _synonyms.Count == 0) return text;
-            
+
             var tokens = text.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i < tokens.Length; i++)
             {
@@ -87,72 +81,122 @@ namespace BinaryHdcService
             return string.Join(" ", tokens);
         }
 
-        /// <summary>
-        /// Performs the full normalization pipeline: CamelCase splitting, 
-        /// synonym expansion, lowercasing, and digit collapse.
-        /// </summary>
-        /// <param name="text">The input string.</param>
-        /// <returns>A clean, normalized string.</returns>
+        /// <summary>Runs camelCase splitting, synonym expansion, lowercasing, and collapses 4+ digit sequences to '0000'.</summary>
         public string Normalize(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return "";
-            
-            // 1. Split Camel Case
+
             var splitText = SplitCamelCase(text);
-            
-            // 2. Expand synonyms
             var expanded = ExpandSynonyms(splitText);
 
-            // 3. Lowercase & digit normalization
+            // Collapse only 4+ digit numbers so short identifiers like Tier 1/2/3 remain distinct
             var normalized = expanded.ToLowerInvariant();
-            normalized = Regex.Replace(normalized, @"[0-9]", "0");
-            
+            normalized = LongDigitSequence.Replace(normalized, "0000");
+
             return normalized.Trim();
         }
 
-        /// <summary>
-        /// Breaks a string into a list of n-grams after normalization.
-        /// </summary>
-        /// <param name="text">The text to process.</param>
-        /// <returns>A list of overlapping character n-grams.</returns>
+        /// <summary>Extracts non-stopword tokens from normalized text, capping repeats per word (falls back to raw tokens if all words are stopwords).</summary>
+        public List<string> ExtractCleanWords(string normalizedText, int maxRepeatPerWord = 2)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedText)) return new List<string>();
+
+            var rawTokens = WordSplitter.Split(normalizedText)
+                .Where(w => w.Length >= 2 && w != "0000")
+                .ToList();
+
+            var filtered = rawTokens.Where(w => !_commonWords.Contains(w)).ToList();
+            // Keep raw tokens when every word in a short input is a stopword (e.g., "true" or "open")
+            var source = filtered.Count > 0 ? filtered : rawTokens;
+
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var result = new List<string>(source.Count);
+            foreach (var word in source)
+            {
+                counts.TryGetValue(word, out int c);
+                if (c < maxRepeatPerWord)
+                {
+                    counts[word] = c + 1;
+                    result.Add(word);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Extracts overlapping character n-grams per cleaned word (falling back to the normalized string if no clean words remain).</summary>
         public List<string> GetNGrams(string text)
         {
             var normalized = Normalize(text);
             if (string.IsNullOrEmpty(normalized)) return new List<string>();
 
-            if (normalized.Length < _ngramSize) return new List<string> { normalized };
+            var words = ExtractCleanWords(normalized);
+            if (words.Count == 0)
+            {
+                if (normalized.Length < _ngramSize) return new List<string> { normalized };
+                var fallback = new List<string>();
+                for (int i = 0; i <= normalized.Length - _ngramSize; i++)
+                {
+                    fallback.Add(normalized.Substring(i, _ngramSize));
+                }
+                return fallback;
+            }
 
             var ngrams = new List<string>();
-            for (int i = 0; i <= normalized.Length - _ngramSize; i++)
+            foreach (var word in words)
             {
-                ngrams.Add(normalized.Substring(i, _ngramSize));
+                if (word.Length < _ngramSize)
+                {
+                    ngrams.Add(word);
+                    continue;
+                }
+                for (int i = 0; i <= word.Length - _ngramSize; i++)
+                {
+                    ngrams.Add(word.Substring(i, _ngramSize));
+                }
             }
             return ngrams;
         }
 
-        /// <summary>
-        /// Returns whether the Tiktoken subword tokenizer is available.
-        /// </summary>
+        /// <summary>True when a Tiktoken tokenizer is configured.</summary>
         public bool HasTiktoken => _tiktoken != null;
 
-        /// <summary>
-        /// Tokenizes text into BPE subword strings using the Tiktoken (o200k_base) tokenizer.
-        /// Falls back to n-grams if Tiktoken is not configured.
-        /// </summary>
-        /// <param name="text">The raw text to tokenize.</param>
-        /// <returns>A list of subword token strings.</returns>
+        /// <summary>Encodes cleaned words into stem/short-word tokens plus space-prefixed Tiktoken BPE subwords, falling back to n-grams if unconfigured.</summary>
         public List<string> GetSubwordTokens(string text)
         {
-            if (_tiktoken == null || string.IsNullOrWhiteSpace(text))
-                return GetNGrams(text);
+            var normalized = Normalize(text);
+            if (string.IsNullOrWhiteSpace(normalized)) return new List<string>();
 
-            var ids = _tiktoken.EncodeToIds(text);
-            var tokens = new List<string>(ids.Count);
-            foreach (var id in ids)
+            if (_tiktoken == null)
             {
-                // Prefix with _TK_ to keep subword tokens in a separate namespace from n-gram tokens
-                tokens.Add($"_TK_{id}");
+                return GetNGrams(normalized);
             }
+
+            var words = ExtractCleanWords(normalized);
+            if (words.Count == 0)
+            {
+                var rawIds = _tiktoken.EncodeToIds(normalized);
+                return rawIds.Select(id => $"_TK_{id}").ToList();
+            }
+
+            var tokens = new List<string>(words.Count * 2);
+            foreach (var word in words)
+            {
+                if (word.Length >= 4)
+                {
+                    tokens.Add($"_STEM_{word.Substring(0, 4)}");
+                }
+                else
+                {
+                    tokens.Add($"_W_{word}");
+                }
+                // Prefix with a space so BPE tokenization is position-invariant
+                var ids = _tiktoken.EncodeToIds(" " + word);
+                foreach (var id in ids)
+                {
+                    tokens.Add($"_TK_{id}");
+                }
+            }
+
             return tokens;
         }
     }
