@@ -24,8 +24,22 @@ These binary vectors work directly with SQL Server 2025 `BIT_COUNT` queries, all
   ```bash
   dotnet run --project BinaryHdcService.csproj
   ```
+* **Test**:
+  ```bash
+  dotnet test hdc-dotnet.sln
+  ```
 * **Swagger UI**: `http://localhost:5055/swagger`
 * **Configuration**: Hybrid weights default to `Hdc:NgramWeight = 1` and `Hdc:SubwordWeight = 2`. Override them in `appsettings.json` or via environment variables (`Hdc__NgramWeight`, `Hdc__SubwordWeight`).
+
+---
+
+## Documentation
+
+* [Part 1: Theory and Mathematics of HDC](docs/01_Theory_and_Mathematics.md)
+* [Part 2: .NET 8 Microservice Architecture](docs/02_Architecture_DotNet.md)
+* [Part 3: SQL Server 2022+ & 2025 Integration](docs/03_SQL_Server_Integration.md)
+* [Part 4: Core API Reference](docs/04_Core_API_Reference.md)
+* [Part 5: Advanced Holographics API](docs/05_Advanced_Holographics.md)
 
 ---
 
@@ -136,20 +150,27 @@ Combines multiple column/value pairs into a single row vector using XOR binding 
 
 ---
 
-## Part 4: SQL Server 2025 Integration Example
+## Part 4: SQL Server 2022+ & 2025 Integration Example
 
-Example T-SQL similarity query against stored `VARBINARY(1024)` vectors using `BIT_COUNT`:
+`BIT_COUNT` and `GENERATE_SERIES` require SQL Server 2022+ (compatibility level 160+, including SQL Server 2025). Because T-SQL's `^` (XOR) operator requires integer operands rather than `VARBINARY`, slice each 1,024-byte `VARBINARY(1024)` vector into 128 8-byte `BIGINT` words for exact in-SQL Hamming scoring (or send candidate hex vectors to `POST /batch-similarity` for parallel API-side scoring):
 
 ```sql
-DECLARE @TargetHex VARBINARY(1024) = 0xABCD...; -- 8,192-bit hex string from the .NET API
+DECLARE @TargetHex VARBINARY(1024) = 0xABCD...; -- 8,192-bit (1,024-byte) hex value from the .NET API
 
-SELECT TOP 10 
-    Id, 
-    DispatchMetadata,
-    -- BIT_COUNT counts differing bits (Hamming distance)
-    -- (8192 - mismatched bits) / 8192 = Normalized similarity
-    ((8192.0 - BIT_COUNT(HdcVector ^ @TargetHex)) / 8192.0) AS SimilarityScore
-FROM Dispatches
-WHERE BIT_COUNT(HdcVector ^ @TargetHex) < 1600 -- Optional filter for > ~80.5% similarity
+SELECT TOP 10
+    d.Id,
+    d.DispatchMetadata,
+    ((8192.0 - hd.MismatchedBits) / 8192.0) AS SimilarityScore
+FROM Dispatches AS d
+CROSS APPLY (
+    SELECT SUM(
+        BIT_COUNT(
+            CAST(SUBSTRING(d.HdcVector, g.value * 8 + 1, 8) AS BIGINT)
+            ^ CAST(SUBSTRING(@TargetHex, g.value * 8 + 1, 8) AS BIGINT)
+        )
+    ) AS MismatchedBits
+    FROM GENERATE_SERIES(0, 127) AS g
+) AS hd
+WHERE hd.MismatchedBits < 1600 -- Optional filter for > ~80.5% similarity
 ORDER BY SimilarityScore DESC;
 ```
